@@ -1,0 +1,58 @@
+steps:
+  # 1. Install Dependencies
+  # 🌟 FIX: Using specific 'node:20' image to meet Next.js requirement (>= 20.0.0)
+  - name: 'node:20'
+    id: Install Dependencies
+    entrypoint: 'npm' # Must specify the entrypoint command for non-gcr.io images
+    args: ['ci']      # Using 'ci' (Clean Install) is better for CI environments
+
+  # 2. Build React/Next.js Application
+  # 🌟 FIX: Using specific 'node:22' image to meet Next.js requirement
+  - name: 'node:20'
+    id: Build Application
+    entrypoint: 'npm'
+    args: ['run', 'build']
+
+  # 3. Build Docker Container Image
+  - name: 'gcr.io/cloud-builders/docker'
+    id: Docker Build
+    args:
+      - 'build'
+      - '-t'
+      - '${_LOCATION}-docker.pkg.dev/$PROJECT_ID/${_REPO_NAME}/${_IMAGE_NAME}:$SHORT_SHA' # Tagging with full AR path
+      - '.'
+
+  # 4. Push Image to Artifact Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    id: Docker Push
+    args:
+      - 'push'
+      - '${_LOCATION}-docker.pkg.dev/$PROJECT_ID/${_REPO_NAME}/${_IMAGE_NAME}:$SHORT_SHA'
+      
+  # 5. Deploy to Cloud Run
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: Deploy to Cloud Run
+    args:
+      - 'run'
+      - 'deploy'
+      - '${_SERVICE_NAME}' # Cloud Run Service Name
+      - '--image'
+      - '${_LOCATION}-docker.pkg.dev/$PROJECT_ID/${_REPO_NAME}/${_IMAGE_NAME}:$SHORT_SHA'
+      - '--region=${_LOCATION}'
+      - '--platform=managed'
+      - '--allow-unauthenticated' # Allowing public access to the frontend
+    # Note: Removed the explicit 'PORT=8080' env since Cloud Run sets it by default.
+    # The container must still listen on $PORT, which defaults to 8080.
+
+# Define substitution variables (user-defined placeholders)
+substitutions:
+  _LOCATION: asia-south1             # Mumbai Region
+  _REPO_NAME: money-mate-fe          # Artifact Registry Repository Name
+  _IMAGE_NAME: money-mate-fe-image   # Image Name (The artifact name inside the repo)
+  _SERVICE_NAME: money-mate          # Cloud Run Service Name
+
+# Build Options
+# 🌟 FIX: Solves the "Policy is out of date" / "service_account specified" error.
+# Directs all build logs to Cloud Logging.
+options:
+  logging: CLOUD_LOGGING_ONLY
