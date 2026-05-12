@@ -148,6 +148,16 @@ type ChangeLoanStatusRequest struct {
 	RequiresApproval    bool    `json:"requiresApproval"`
 }
 
+type UserRequest struct {
+	FullName       string  `json:"fullName"`
+	Email          string  `json:"email"`
+	MobileNumber   string  `json:"mobileNumber"`
+	Address        string  `json:"address"`
+	RoleID         uint64  `json:"roleId"`
+	OrganizationID uint64  `json:"organizationId"`
+	BranchID       *uint64 `json:"branchId"`
+}
+
 type reportAttachment struct {
 	FileName string
 	Bytes    []byte
@@ -251,6 +261,9 @@ func (s Services) RefreshToken(refreshToken string) (AuthResponse, error) {
 
 func (s Services) Logout(rawHeader string) error {
 	token := strings.TrimPrefix(rawHeader, "Bearer ")
+	if _, err := s.parseToken(token, "access"); err != nil {
+		return err
+	}
 	return s.Repos.DB.Model(&models.SessionTracking{}).
 		Where("jwt_token = ?", token).
 		Update("session_expiry_time", time.Now()).Error
@@ -337,6 +350,7 @@ func (s Services) CreateLoan(req LoanRequest) (map[string]any, error) {
 		VehicleNumber: req.Vehicle.VehicleNumber, MakeModel: req.Vehicle.MakeModel, ChassisNumber: req.Vehicle.ChassisNumber,
 		EngineNumber: req.Vehicle.EngineNumber, PoliceFine: req.Vehicle.PoliceFine, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
+	policeFineAmount := parseDecimalStringOrZero(req.Vehicle.PoliceFine)
 
 	err = s.Repos.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&borrower).Error; err != nil {
@@ -430,6 +444,11 @@ func (s Services) CreateLoan(req LoanRequest) (map[string]any, error) {
 		}
 		if req.DocumentCharges.GreaterThan(decimal.Zero) {
 			if _, err := s.applyMovementTx(tx, req.OrgID, req.BranchID, "CREDIT_DOCUMENT_CHARGES", "DOCUMENT_CHARGE", fmt.Sprintf("loan-document-charge|%d", loan.ID), req.DocumentCharges, &loan.ID, "Document charges credit HP Number: "+loan.HPNumber, "", false, time.Now()); err != nil {
+				return err
+			}
+		}
+		if policeFineAmount.GreaterThan(decimal.Zero) {
+			if _, err := s.applyMovementTx(tx, req.OrgID, req.BranchID, "CREDIT_POLICE_FINE", "POLICE_FINE", fmt.Sprintf("loan-police-fine|%d", loan.ID), policeFineAmount, &loan.ID, "Police fine credit HP Number: "+loan.HPNumber, "", false, time.Now()); err != nil {
 				return err
 			}
 		}
@@ -637,6 +656,396 @@ func (s Services) GetExpenseSummary(organizationID, branchID uint64) (map[string
 		"openingBalance": reconciled.OpeningBalance, "currentBalance": reconciled.CurrentBalance,
 		"dailyTotalCredit": credit, "dailyTotalDebit": debit,
 	}, nil
+}
+
+func (s Services) CreateUser(req UserRequest) (map[string]any, error) {
+	var (
+		role         models.Role
+		organization models.Organization
+		branch       models.Branch
+	)
+
+	if err := s.Repos.DB.First(&role, req.RoleID).Error; err != nil {
+		return nil, fmt.Errorf("Failed to create user")
+	}
+	if err := s.Repos.DB.First(&organization, req.OrganizationID).Error; err != nil {
+		return nil, fmt.Errorf("Failed to create user")
+	}
+	if req.BranchID == nil {
+		return nil, fmt.Errorf("Failed to create user")
+	}
+	if err := s.Repos.DB.First(&branch, *req.BranchID).Error; err != nil {
+		return nil, fmt.Errorf("Failed to create user")
+	}
+
+	user := models.User{
+		FullName:       req.FullName,
+		Email:          req.Email,
+		MobileNumber:   req.MobileNumber,
+		Address:        req.Address,
+		RoleID:         req.RoleID,
+		OrganizationID: req.OrganizationID,
+		BranchID:       req.BranchID,
+		AuditableColumns: models.AuditableColumns{
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
+			CreatedBy: 1,
+		},
+	}
+	if err := s.Repos.DB.Create(&user).Error; err != nil {
+		return nil, fmt.Errorf("Failed to create user")
+	}
+	return map[string]any{
+		"id":               user.ID,
+		"fullName":         user.FullName,
+		"email":            user.Email,
+		"mobileNumber":     user.MobileNumber,
+		"address":          user.Address,
+		"roleName":         role.RoleName,
+		"organizationName": organization.Name,
+		"branchName":       branch.Name,
+		"createdAt":        user.CreatedAt,
+		"updatedAt":        user.UpdatedAt,
+	}, nil
+}
+
+func (s Services) GetLoanSummaries(branchID, organizationID *uint64, page, size int, closed bool) (map[string]any, error) {
+	var (
+		loans []models.Loan
+		total int64
+	)
+
+	query := s.Repos.DB.Preload("Borrower").Preload("Guarantor").Preload("Vehicle").Where("is_deleted = false")
+	if closed {
+		query = query.Where("loan_status IN ?", []string{"CLOSED", "PRE_CLOSE"})
+	} else {
+		query = query.Where("loan_status NOT IN ?", []string{"CLOSED", "PRE_CLOSE"})
+	}
+	if branchID != nil && *branchID != 0 {
+		query = query.Where("branch_id = ?", *branchID)
+	} else if organizationID != nil && *organizationID != 0 {
+		query = query.Where("organization_id = ?", *organizationID)
+	}
+
+	if err := query.Model(&models.Loan{}).Count(&total).Error; err != nil {
+		return nil, err
+	}
+	if err := query.Order("created_at desc").Offset((page - 1) * size).Limit(size).Find(&loans).Error; err != nil {
+		return nil, err
+	}
+
+	content := make([]map[string]any, 0, len(loans))
+	for _, loan := range loans {
+		var installments []models.Installment
+		if err := s.Repos.DB.Where("loan_id = ? AND is_deleted = false", loan.ID).Find(&installments).Error; err != nil {
+			return nil, err
+		}
+		metrics := summarizeInstallments(installments)
+		content = append(content, map[string]any{
+			"loanId":             loan.ID,
+			"loanAmount":         loan.LoanAmount,
+			"documentCharges":    loan.DocumentCharges,
+			"commission":         loan.Commission,
+			"numberOfInstallments": loan.NumberOfInstallments,
+			"installmentStartDate": formatDateOnly(loan.InstallmentDueDate),
+			"hpNumber":             loan.HPNumber,
+			"loanRecipit":          loan.LoanRecipit,
+			"borrowerName":         loan.Borrower.Name,
+			"borrowerMobile":       loan.Borrower.PrimaryMobile,
+			"guarantorName":        loan.Guarantor.Name,
+			"guarantorMobile":      loan.Guarantor.Mobile,
+			"vehicleNumber":        loan.Vehicle.VehicleNumber,
+			"makeModel":            loan.Vehicle.MakeModel,
+			"isFullyPaid":          metrics.allPaid,
+			"isOverdue30Days":      loanSummaryOverdue30Days(closed, installments),
+			"loanStatus":           loan.LoanStatus,
+			"riskLevel":            s.calculateLoanRisk(loan, installments),
+			"maxOverdueDays":       metrics.maxOverdueDays,
+			"totalOverdueAmount":   metrics.totalOverdueAmount,
+			"interestRate":         loan.InterestRate,
+			"interestType":         loan.InterestType,
+			"overduePercentage":    loan.OverduePercentage,
+			"penaltyFixedAmount":   loan.PenaltyFixedAmount,
+		})
+	}
+
+	return loanPageResponse(content, page-1, size, total), nil
+}
+
+func (s Services) SearchLoans(search string, page, size int) (map[string]any, error) {
+	search = strings.TrimSpace(search)
+	if len(search) < 3 {
+		return nil, HTTPError{Status: http.StatusBadRequest, Message: "Search term must be at least 3 characters"}
+	}
+
+	var (
+		loans []models.Loan
+		total int64
+	)
+
+	prefix := search + "%"
+	query := s.Repos.DB.Model(&models.Loan{}).
+		Joins("LEFT JOIN borrower b ON b.id = loans.borrower_id").
+		Joins("LEFT JOIN guarantor g ON g.id = loans.guarantor_id").
+		Joins("LEFT JOIN vehicles v ON v.id = loans.vehicle_id").
+		Where(`loans.hp_number LIKE ? OR b.name LIKE ? OR b.primary_mobile LIKE ? OR g.name LIKE ? OR g.mobile LIKE ? OR v.vehicle_number LIKE ? OR v.make_model LIKE ?`,
+			prefix, prefix, prefix, prefix, prefix, prefix, prefix)
+
+	if err := query.Count(&total).Error; err != nil {
+		return nil, err
+	}
+	if err := query.
+		Preload("Borrower").
+		Preload("Guarantor").
+		Preload("Vehicle").
+		Order("loans.created_at desc").
+		Offset((page - 1) * size).
+		Limit(size).
+		Find(&loans).Error; err != nil {
+		return nil, err
+	}
+
+	content := make([]map[string]any, 0, len(loans))
+	for _, loan := range loans {
+		var installments []models.Installment
+		if err := s.Repos.DB.Where("loan_id = ?", loan.ID).Find(&installments).Error; err != nil {
+			return nil, err
+		}
+		metrics := summarizeInstallments(installments)
+		content = append(content, map[string]any{
+			"loanId":               loan.ID,
+			"loanAmount":           loan.LoanAmount,
+			"documentCharges":      loan.DocumentCharges,
+			"commission":           loan.Commission,
+			"numberOfInstallments": loan.NumberOfInstallments,
+			"installmentStartDate": formatDateOnly(loan.InstallmentDueDate),
+			"hpNumber":             loan.HPNumber,
+			"loanRecipit":          loan.LoanRecipit,
+			"borrowerName":         blankIfNil(loan.Borrower.Name),
+			"borrowerMobile":       blankIfNil(loan.Borrower.PrimaryMobile),
+			"guarantorName":        blankIfNil(loan.Guarantor.Name),
+			"guarantorMobile":      blankIfNil(loan.Guarantor.Mobile),
+			"vehicleNumber":        blankIfNil(loan.Vehicle.VehicleNumber),
+			"makeModel":            blankIfNil(loan.Vehicle.MakeModel),
+			"isFullyPaid":          loan.LoanStatus == "CLOSED",
+			"isOverdue30Days":      loanSearchOverdue30Days(loan, installments),
+			"loanStatus":           loan.LoanStatus,
+			"riskLevel":            s.calculateLoanRisk(loan, installments),
+			"maxOverdueDays":       metrics.maxOverdueDays,
+			"totalOverdueAmount":   metrics.totalOverdueAmount,
+			"interestRate":         loan.InterestRate,
+			"interestType":         loan.InterestType,
+			"overduePercentage":    loan.OverduePercentage,
+			"penaltyFixedAmount":   loan.PenaltyFixedAmount,
+		})
+	}
+
+	return loanPageResponse(content, page-1, size, total), nil
+}
+
+func (s Services) GetLoanDetail(loanID uint64) (map[string]any, error) {
+	var loan models.Loan
+	if err := s.Repos.DB.Preload("Borrower").Preload("Guarantor").Preload("Vehicle").
+		Where("id = ? AND is_deleted = false", loanID).
+		First(&loan).Error; err != nil {
+		return nil, HTTPError{Status: http.StatusNotFound, Message: "Loan not found"}
+	}
+
+	var installments []models.Installment
+	if err := s.Repos.DB.Where("loan_id = ? AND is_deleted = false", loan.ID).Order("installment_number asc").Find(&installments).Error; err != nil {
+		return nil, err
+	}
+
+	var paymentRows []models.PaymentHistory
+	if err := s.Repos.DB.Where("loan_id = ? AND (is_deleted = false OR is_deleted IS NULL)", loan.ID).Order("created_at asc").Find(&paymentRows).Error; err != nil {
+		return nil, err
+	}
+	paymentsByInstallment := make(map[uint64][]map[string]any)
+	overallPaidAmount := decimal.Zero
+	for _, payment := range paymentRows {
+		overallPaidAmount = overallPaidAmount.Add(payment.PaidAmount).Add(payment.FineAmount)
+		paymentsByInstallment[payment.InstallmentID] = append(paymentsByInstallment[payment.InstallmentID], map[string]any{
+			"paidAmount":         payment.PaidAmount,
+			"paidDate":           formatDateOnly(payment.PaidDate),
+			"fineAmount":         payment.FineAmount,
+			"paymentMode":        payment.PaymentMode,
+			"paymentReference":   payment.PaymentReference,
+			"installmentRecipit": payment.InstallmentRecipit,
+		})
+	}
+
+	overallDueAmount := decimal.Zero
+	installmentDTOs := make([]map[string]any, 0, len(installments))
+	for _, inst := range installments {
+		remaining := inst.AmountDue.Add(inst.PenaltyAmount).Sub(inst.AmountPaid)
+		overallDueAmount = overallDueAmount.Add(remaining)
+		installmentDTOs = append(installmentDTOs, map[string]any{
+			"installmentId":    inst.ID,
+			"installmentNumber": inst.InstallmentNumber,
+			"dueDate":           formatDateOnly(inst.DueDate),
+			"amountDue":         inst.AmountDue,
+			"amountPaid":        inst.AmountPaid,
+			"isPaid":            inst.IsPaid,
+			"paidDate":          formatOptionalDate(inst.PaidDate),
+			"paymentReference":  inst.PaymentReference,
+			"amountRemaining":   remaining,
+			"paymentHistory":    paymentsByInstallment[inst.ID],
+			"principalAmount":   inst.PrincipalAmount,
+			"interestAmount":    inst.InterestAmount,
+			"penaltyAmount":     inst.PenaltyAmount,
+			"overdueDays":       inst.OverdueDays,
+			"isOverdue":         inst.OverdueDays > 0,
+			"status":            inst.Status,
+		})
+	}
+
+	var statusHistory []models.LoanStatusHistory
+	if err := s.Repos.DB.Where("loan_id = ?", loan.ID).Order("status_date desc").Find(&statusHistory).Error; err != nil {
+		return nil, err
+	}
+	statusDTOs := make([]map[string]any, 0, len(statusHistory))
+	for _, history := range statusHistory {
+		item := map[string]any{
+			"id":               history.ID,
+			"status":           history.LoanStatus,
+			"statusDate":       history.StatusDate,
+			"remarks":          history.Remarks,
+			"changedBy":        history.ChangedBy,
+			"requiresApproval": history.RequiresApproval,
+			"approvalStatus":   history.ApprovalStatus,
+			"approvedBy":       history.ApprovedBy,
+			"approvedDate":     history.ApprovedDate,
+			"approvalRemarks":  history.ApprovalRemarks,
+		}
+
+		var preclosure models.PreclosureDetails
+		if err := s.Repos.DB.Where("history_id = ?", history.ID).First(&preclosure).Error; err == nil {
+			item["dueAmountPaying"] = preclosure.DueAmountPaying
+			item["preClosureCharges"] = preclosure.PreclosureCharges
+			item["totalPayable"] = preclosure.TotalPayable
+			item["paidDate"] = formatOptionalDate(preclosure.PaidDate)
+			item["paymentMode"] = preclosure.PaymentMode
+			item["paymentReference"] = preclosure.PaymentReference
+			item["paymentReceipt"] = preclosure.PaymentReceipt
+		}
+
+		var cease models.CeaseVehicleDetails
+		if err := s.Repos.DB.Where("history_id = ?", history.ID).First(&cease).Error; err == nil {
+			item["ceasingDate"] = formatOptionalDate(cease.CeasingDate)
+			item["ceasingPersonName"] = cease.CeasingPersonName
+			item["ceasingCharges"] = cease.CeasingCharges
+			item["vehiclePlaceAddress"] = cease.VehiclePlaceAddress
+		}
+
+		var auction models.AuctionDetails
+		if err := s.Repos.DB.Where("history_id = ?", history.ID).First(&auction).Error; err == nil {
+			item["auctionDate"] = formatOptionalDate(auction.AuctionDate)
+			item["buyerName"] = auction.BuyerName
+			item["buyerMobileNumber"] = auction.BuyerMobileNumber
+			item["auctionAmount"] = auction.AuctionAmount
+		}
+		statusDTOs = append(statusDTOs, item)
+	}
+
+	if loan.LoanStatus == "PRE_CLOSE" && len(statusHistory) > 0 {
+		for _, history := range statusHistory {
+			if history.LoanStatus != "PRE_CLOSE" {
+				continue
+			}
+			var preclosure models.PreclosureDetails
+			if err := s.Repos.DB.Where("history_id = ?", history.ID).First(&preclosure).Error; err == nil {
+				overallPaidAmount = overallPaidAmount.Add(preclosure.DueAmountPaying).Add(preclosure.PreclosureCharges)
+				overallDueAmount = decimal.Zero
+				break
+			}
+		}
+	}
+
+	return map[string]any{
+		"loanId":               loan.ID,
+		"loanAmount":           loan.LoanAmount,
+		"documentCharges":      loan.DocumentCharges,
+		"commission":           loan.Commission,
+		"numberOfInstallments": loan.NumberOfInstallments,
+		"installmentStartDate": formatDateOnly(loan.InstallmentDueDate),
+		"referredByType":       loan.ReferredByType,
+		"referredById":         loan.ReferredByID,
+		"referredByName":       s.getReferrerName(loan.ReferredByType, loan.ReferredByID),
+		"status":               loan.LoanStatus,
+		"hpNumber":             loan.HPNumber,
+		"loanRecipit":          loan.LoanRecipit,
+		"totalInterestAmount":  loan.TotalInterestAmount,
+		"interestRate":         loan.InterestRate,
+		"interestType":         loan.InterestType,
+		"overduePercentage":    loan.OverduePercentage,
+		"penaltyFixedAmount":   loan.PenaltyFixedAmount,
+		"riskLevel":            s.calculateLoanRisk(loan, installments),
+		"overallPaidAmount":    overallPaidAmount,
+		"overallDueAmount":     overallDueAmount,
+		"borrower": map[string]any{
+			"name":            loan.Borrower.Name,
+			"primaryMobile":   loan.Borrower.PrimaryMobile,
+			"secondaryMobile": loan.Borrower.SecondaryMobile,
+			"address":         loan.Borrower.Address,
+			"photo":           loan.Borrower.Photo,
+			"idProof":         loan.Borrower.IDProof,
+		},
+		"guarantor": map[string]any{
+			"name":            loan.Guarantor.Name,
+			"mobile":          loan.Guarantor.Mobile,
+			"secondaryMobile": loan.Guarantor.SecondaryMobile,
+			"address":         loan.Guarantor.Address,
+			"photo":           loan.Guarantor.Photo,
+			"idProof":         loan.Guarantor.IDProof,
+		},
+		"vehicle": map[string]any{
+			"vehicleNumber": loan.Vehicle.VehicleNumber,
+			"makeModel":     loan.Vehicle.MakeModel,
+			"chassisNumber": loan.Vehicle.ChassisNumber,
+			"engineNumber":  loan.Vehicle.EngineNumber,
+			"policeFine":    loan.Vehicle.PoliceFine,
+		},
+		"installments": installmentDTOs,
+		"statusHistory": statusDTOs,
+	}, nil
+}
+
+func (s Services) SoftDeleteLoan(loanID uint64) error {
+	return s.Repos.DB.Transaction(func(tx *gorm.DB) error {
+		var loan models.Loan
+		if err := tx.Where("id = ? AND is_deleted = false", loanID).First(&loan).Error; err != nil {
+			return HTTPError{Status: http.StatusNotFound, Message: fmt.Sprintf("Loan not found with ID: %d", loanID)}
+		}
+
+		var paymentRows []models.PaymentHistory
+		if err := tx.Where("loan_id = ? AND (is_deleted = false OR is_deleted IS NULL)", loanID).Find(&paymentRows).Error; err != nil {
+			return err
+		}
+		totalPaid := decimal.Zero
+		for _, payment := range paymentRows {
+			totalPaid = totalPaid.Add(payment.PaidAmount).Add(payment.FineAmount)
+		}
+		if totalPaid.GreaterThan(decimal.Zero) {
+			return HTTPError{Status: http.StatusBadRequest, Message: "Cannot delete a loan that already has payments"}
+		}
+
+		if err := tx.Model(&models.Installment{}).Where("loan_id = ? AND is_deleted = false", loanID).Updates(map[string]any{
+			"is_deleted": true,
+			"updated_by": 1,
+		}).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&models.PaymentHistory{}).Where("loan_id = ?", loanID).Update("is_deleted", true).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&models.Loan{}).Where("id = ?", loanID).Updates(map[string]any{
+			"is_deleted": true,
+			"updated_by": 1,
+		}).Error; err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s Services) ChangeLoanStatus(loanID uint64, req ChangeLoanStatusRequest) (map[string]any, error) {
@@ -1218,6 +1627,18 @@ func parseDateTimeInLocation(raw string, loc *time.Location) (time.Time, error) 
 	return time.Time{}, fmt.Errorf("invalid")
 }
 
+func parseDecimalStringOrZero(raw string) decimal.Decimal {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return decimal.Zero
+	}
+	value, err := decimal.NewFromString(raw)
+	if err != nil {
+		return decimal.Zero
+	}
+	return value
+}
+
 func chooseDecimal(primary, fallback decimal.Decimal) decimal.Decimal {
 	if !primary.Equal(decimal.Zero) {
 		return primary
@@ -1265,6 +1686,150 @@ func buildPaymentSourceID(req InstallmentPaymentRequest) string {
 
 func buildExpenseSourceID(req ExpenseRequest) string {
 	return fmt.Sprintf("expense|%d|%d|%s|%s|%s|%s|%s", req.OrganizationID, req.BranchID, req.TransactionType, req.Amount.StringFixed(2), req.TransactionTimestamp, req.PaymentMode, strings.TrimSpace(req.Description))
+}
+
+func loanPageResponse(content []map[string]any, page, size int, total int64) map[string]any {
+	totalPages := 0
+	if size > 0 {
+		totalPages = int((total + int64(size) - 1) / int64(size))
+	}
+	return map[string]any{
+		"content":          content,
+		"pageable":         map[string]any{"pageNumber": page, "pageSize": size},
+		"totalElements":    total,
+		"totalPages":       totalPages,
+		"last":             page+1 >= totalPages,
+		"size":             size,
+		"number":           page,
+		"sort":             map[string]any{"sorted": false, "unsorted": true, "empty": true},
+		"numberOfElements": len(content),
+		"first":            page == 0,
+		"empty":            len(content) == 0,
+	}
+}
+
+type installmentMetrics struct {
+	allPaid            bool
+	maxOverdueDays     int
+	totalOverdueAmount decimal.Decimal
+}
+
+func summarizeInstallments(installments []models.Installment) installmentMetrics {
+	metrics := installmentMetrics{allPaid: len(installments) > 0, totalOverdueAmount: decimal.Zero}
+	if len(installments) == 0 {
+		metrics.allPaid = false
+	}
+	for _, installment := range installments {
+		if installment.OverdueDays > metrics.maxOverdueDays {
+			metrics.maxOverdueDays = installment.OverdueDays
+		}
+		if installment.OverdueDays > 0 {
+			metrics.totalOverdueAmount = metrics.totalOverdueAmount.Add(installment.AmountDue.Add(installment.PenaltyAmount).Sub(installment.AmountPaid))
+		}
+		if !installment.IsPaid {
+			metrics.allPaid = false
+		}
+	}
+	return metrics
+}
+
+func loanSummaryOverdue30Days(closed bool, installments []models.Installment) bool {
+	now := time.Now()
+	if closed {
+		for _, installment := range installments {
+			if installment.IsPaid && installment.PaidDate != nil && installment.PaidDate.After(now.AddDate(0, 0, -30)) {
+				return false
+			}
+		}
+		return len(installments) > 0
+	}
+	for _, installment := range installments {
+		if !installment.IsPaid && !installment.DueDate.IsZero() && installment.DueDate.Before(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func loanSearchOverdue30Days(loan models.Loan, installments []models.Installment) bool {
+	if loan.InstallmentDueDate.IsZero() {
+		return false
+	}
+	if loan.LoanStatus == "CLOSED" {
+		return false
+	}
+	if !loan.InstallmentDueDate.Before(time.Now().AddDate(0, 0, -30)) {
+		return false
+	}
+	for _, installment := range installments {
+		if installment.OverdueDays > 0 || !installment.IsPaid {
+			return true
+		}
+	}
+	return false
+}
+
+func formatDateOnly(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.Format("2006-01-02")
+}
+
+func formatOptionalDate(value *time.Time) any {
+	if value == nil || value.IsZero() {
+		return nil
+	}
+	return value.Format("2006-01-02")
+}
+
+func blankIfNil(value string) string {
+	return value
+}
+
+func (s Services) getReferrerName(referrerType string, referrerID *uint64) string {
+	switch strings.ToUpper(strings.TrimSpace(referrerType)) {
+	case "AGENT":
+		if referrerID == nil {
+			return "Unknown User"
+		}
+		var agent models.Agent
+		if err := s.Repos.DB.First(&agent, *referrerID).Error; err == nil && strings.TrimSpace(agent.Name) != "" {
+			return agent.Name
+		}
+		return "Unknown User"
+	case "CONSULTANT":
+		if referrerID == nil {
+			return "Unknown Agent"
+		}
+		var consultant models.Consultant
+		if err := s.Repos.DB.First(&consultant, *referrerID).Error; err == nil && strings.TrimSpace(consultant.Name) != "" {
+			return consultant.Name
+		}
+		return "Unknown Agent"
+	case "MECHANIC":
+		if referrerID == nil {
+			return "Unknown Partner"
+		}
+		var mechanic models.Mechanic
+		if err := s.Repos.DB.First(&mechanic, *referrerID).Error; err == nil && strings.TrimSpace(mechanic.Name) != "" {
+			return mechanic.Name
+		}
+		return "Unknown Partner"
+	case "SHOWROOM":
+		if referrerID == nil {
+			return "Unknown Partner"
+		}
+		var showroom models.Showroom
+		if err := s.Repos.DB.First(&showroom, *referrerID).Error; err == nil && strings.TrimSpace(showroom.Name) != "" {
+			return showroom.Name
+		}
+		return "Unknown Partner"
+	case "DIRECT_CUSTOMER", "":
+		return "Direct Customer"
+	default:
+		return "Direct Customer"
+	}
 }
 
 func buildReportPDF(ctx reportPDFContext) ([]byte, error) {

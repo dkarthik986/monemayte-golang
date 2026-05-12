@@ -1,12 +1,13 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/shopspring/decimal"
 
 	"github.com/karthik986/moneymate-go/internal/models"
 	"github.com/karthik986/moneymate-go/internal/middleware"
@@ -103,37 +104,29 @@ func registerUsers(api *gin.RouterGroup, services store.Services) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 			return
 		}
-		c.JSON(http.StatusOK, user)
+		c.JSON(http.StatusOK, gin.H{
+			"id":             user.ID,
+			"fullName":       user.FullName,
+			"email":          user.Email,
+			"mobileNumber":   user.MobileNumber,
+			"address":        user.Address,
+			"roleId":         user.RoleID,
+			"organizationId": user.OrganizationID,
+			"branchId":       user.BranchID,
+		})
 	})
 	group.POST("", func(c *gin.Context) {
-		var req struct {
-			FullName       string `json:"fullName"`
-			Email          string `json:"email"`
-			MobileNumber   string `json:"mobileNumber"`
-			Address        string `json:"address"`
-			RoleID         uint64 `json:"roleId"`
-			OrganizationID uint64 `json:"organizationId"`
-			BranchID       *uint64 `json:"branchId"`
-		}
+		var req store.UserRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-
-		user := models.User{
-			FullName: req.FullName, Email: req.Email, MobileNumber: req.MobileNumber,
-			Address: req.Address, RoleID: req.RoleID, OrganizationID: req.OrganizationID, BranchID: req.BranchID,
-			AuditableColumns: models.AuditableColumns{CreatedAt: time.Now(), UpdatedAt: time.Now()},
-		}
-		if err := services.Repos.DB.Create(&user).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		resp, err := services.CreateUser(req)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create user"})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{
-			"id": user.ID, "fullName": user.FullName, "email": user.Email, "mobileNumber": user.MobileNumber,
-			"address": user.Address, "roleName": "", "organizationName": "", "branchName": "",
-			"createdAt": user.CreatedAt, "updatedAt": user.UpdatedAt,
-		})
+		c.JSON(http.StatusOK, resp)
 	})
 }
 
@@ -151,7 +144,15 @@ func registerOrganizations(api *gin.RouterGroup, services store.Services) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, org)
+		c.JSON(http.StatusOK, gin.H{
+			"id":           org.ID,
+			"name":         org.Name,
+			"address":      org.Address,
+			"mobileNumber": org.MobileNumber,
+			"phoneNumber":  org.PhoneNumber,
+			"email":        org.Email,
+			"isActive":     org.IsActive,
+		})
 	})
 	group.PUT("/update/:id", func(c *gin.Context) {
 		var org models.Organization
@@ -159,26 +160,62 @@ func registerOrganizations(api *gin.RouterGroup, services store.Services) {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		if err := c.ShouldBindJSON(&org); err != nil {
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		org.Name = req.Name
 		org.UpdatedAt = time.Now()
 		if err := services.Repos.DB.Save(&org).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, org)
+		c.JSON(http.StatusOK, gin.H{
+			"id":           org.ID,
+			"name":         org.Name,
+			"address":      org.Address,
+			"mobileNumber": org.MobileNumber,
+			"phoneNumber":  org.PhoneNumber,
+			"email":        org.Email,
+			"isActive":     org.IsActive,
+		})
 	})
 	group.GET("/getAll", func(c *gin.Context) {
 		var orgs []models.Organization
 		services.Repos.DB.Where("is_deleted = false").Find(&orgs)
-		c.JSON(http.StatusOK, orgs)
+		response := make([]gin.H, 0, len(orgs))
+		for _, org := range orgs {
+			response = append(response, gin.H{
+				"id":           org.ID,
+				"name":         org.Name,
+				"address":      org.Address,
+				"mobileNumber": org.MobileNumber,
+				"phoneNumber":  org.PhoneNumber,
+				"email":        org.Email,
+				"isActive":     org.IsActive,
+			})
+		}
+		c.JSON(http.StatusOK, response)
 	})
 	group.GET("/getAllActive", func(c *gin.Context) {
 		var orgs []models.Organization
 		services.Repos.DB.Where("is_deleted = false AND is_active = true").Find(&orgs)
-		c.JSON(http.StatusOK, orgs)
+		response := make([]gin.H, 0, len(orgs))
+		for _, org := range orgs {
+			response = append(response, gin.H{
+				"id":           org.ID,
+				"name":         org.Name,
+				"address":      org.Address,
+				"mobileNumber": org.MobileNumber,
+				"phoneNumber":  org.PhoneNumber,
+				"email":        org.Email,
+				"isActive":     org.IsActive,
+			})
+		}
+		c.JSON(http.StatusOK, response)
 	})
 	group.GET("/:id", func(c *gin.Context) {
 		var org models.Organization
@@ -186,15 +223,31 @@ func registerOrganizations(api *gin.RouterGroup, services store.Services) {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.JSON(http.StatusOK, org)
+		c.JSON(http.StatusOK, gin.H{
+			"id":           org.ID,
+			"name":         org.Name,
+			"address":      org.Address,
+			"mobileNumber": org.MobileNumber,
+			"phoneNumber":  org.PhoneNumber,
+			"email":        org.Email,
+			"isActive":     org.IsActive,
+		})
 	})
 	group.GET("/details/:id", func(c *gin.Context) {
 		var org models.Organization
-		if err := services.Repos.DB.First(&org, c.Param("id")).Error; err != nil {
+		if err := services.Repos.DB.Where("id = ? AND is_deleted = false", c.Param("id")).First(&org).Error; err != nil {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.JSON(http.StatusOK, org)
+		c.JSON(http.StatusOK, gin.H{
+			"id":           org.ID,
+			"name":         org.Name,
+			"address":      org.Address,
+			"mobileNumber": org.MobileNumber,
+			"phoneNumber":  org.PhoneNumber,
+			"email":        org.Email,
+			"isActive":     org.IsActive,
+		})
 	})
 	group.DELETE("/delete/:id", func(c *gin.Context) {
 		services.Repos.DB.Model(&models.Organization{}).Where("id = ?", c.Param("id")).Update("is_deleted", true)
@@ -218,10 +271,15 @@ func registerBranches(api *gin.RouterGroup, services store.Services) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		var org models.Organization
+		if err := services.Repos.DB.First(&org, req.OrganizationID).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Organization not found"})
+			return
+		}
 		branch := models.Branch{
 			Name: req.Name, Address: req.Address, MobileNumber: req.MobileNumber, PhoneNumber: req.PhoneNumber,
 			Email: req.Email, OrganizationID: req.OrganizationID,
-			AuditableColumns: models.AuditableColumns{CreatedAt: time.Now(), UpdatedAt: time.Now()},
+			AuditableColumns: models.AuditableColumns{CreatedAt: time.Now(), UpdatedAt: time.Now(), CreatedBy: 1},
 		}
 		if err := services.Repos.DB.Create(&branch).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -249,6 +307,11 @@ func registerBranches(api *gin.RouterGroup, services store.Services) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		var org models.Organization
+		if err := services.Repos.DB.First(&org, req.OrganizationID).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Organization not found"})
+			return
+		}
 		branch.Name = req.Name
 		branch.Address = req.Address
 		branch.MobileNumber = req.MobileNumber
@@ -256,6 +319,7 @@ func registerBranches(api *gin.RouterGroup, services store.Services) {
 		branch.Email = req.Email
 		branch.OrganizationID = req.OrganizationID
 		branch.UpdatedAt = time.Now()
+		branch.UpdatedBy = 1
 		services.Repos.DB.Save(&branch)
 		replaceBranchHeads(c, services, branch.ID, req.BranchHeadIDs)
 		c.JSON(http.StatusOK, gin.H{"id": branch.ID, "name": branch.Name, "address": branch.Address, "mobileNumber": branch.MobileNumber, "phoneNumber": branch.PhoneNumber, "email": branch.Email, "organizationId": branch.OrganizationID, "branchHeadIds": req.BranchHeadIDs, "createdAt": branch.CreatedAt, "updatedAt": branch.UpdatedAt})
@@ -269,7 +333,13 @@ func registerBranches(api *gin.RouterGroup, services store.Services) {
 		services.Repos.DB.Where("organization_id = ? AND is_deleted = false", c.Param("orgId")).Offset(page * size).Limit(size).Find(&items)
 		content := make([]gin.H, 0, len(items))
 		for _, item := range items {
-			content = append(content, gin.H{"id": item.ID, "name": item.Name, "address": item.Address, "mobileNumber": item.MobileNumber, "phoneNumber": item.PhoneNumber, "email": item.Email, "organizationId": item.OrganizationID, "branchHeadIds": []uint64{}, "createdAt": item.CreatedAt, "updatedAt": item.UpdatedAt})
+			var heads []models.BranchHead
+			services.Repos.DB.Where("branch_id = ?", item.ID).Find(&heads)
+			headIDs := make([]uint64, 0, len(heads))
+			for _, head := range heads {
+				headIDs = append(headIDs, head.UserID)
+			}
+			content = append(content, gin.H{"id": item.ID, "name": item.Name, "address": item.Address, "mobileNumber": item.MobileNumber, "phoneNumber": item.PhoneNumber, "email": item.Email, "organizationId": item.OrganizationID, "branchHeadIds": headIDs, "createdAt": item.CreatedAt, "updatedAt": item.UpdatedAt})
 		}
 		c.JSON(http.StatusOK, pageResponse(content, page, size, total))
 	})
@@ -280,6 +350,10 @@ func registerBranches(api *gin.RouterGroup, services store.Services) {
 			return
 		}
 		branchID, _ := strconv.ParseUint(c.Param("branchId"), 10, 64)
+		if len(req.BranchHeadIDs) == 0 {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "No valid branch heads found"})
+			return
+		}
 		replaceBranchHeads(c, services, branchID, req.BranchHeadIDs)
 		var branch models.Branch
 		services.Repos.DB.First(&branch, branchID)
@@ -302,18 +376,26 @@ func registerSimpleCRUD(group *gin.RouterGroup, services store.Services, model i
 	})
 	group.GET("/getAllByOrganization", func(c *gin.Context) {
 		rows := emptySliceFor(prefix)
-		services.Repos.DB.Model(model).Where("is_deleted = false AND organization_id = ?", c.Query("organizationId")).Find(rows)
+		query := services.Repos.DB.Model(model).Where("is_deleted = false")
+		if prefix != "showrooms" {
+			query = query.Where("organization_id = ?", c.Query("organizationId"))
+		}
+		query.Find(rows)
 		c.JSON(http.StatusOK, rows)
 	})
 	group.GET("/getAllByOrganizationAndBranch", func(c *gin.Context) {
 		rows := emptySliceFor(prefix)
-		services.Repos.DB.Model(model).Where("is_deleted = false AND organization_id = ? AND branch_id = ?", c.Query("organizationId"), c.Query("branchId")).Find(rows)
+		query := services.Repos.DB.Model(model).Where("is_deleted = false")
+		if prefix != "showrooms" {
+			query = query.Where("organization_id = ? AND branch_id = ?", c.Query("organizationId"), c.Query("branchId"))
+		}
+		query.Find(rows)
 		c.JSON(http.StatusOK, rows)
 	})
 	group.GET("/getById/:id", func(c *gin.Context) {
 		instance := emptyItemFor(prefix)
 		if err := services.Repos.DB.Model(model).Where("id = ? AND is_deleted = false", c.Param("id")).First(instance).Error; err != nil {
-			c.Status(http.StatusNotFound)
+			c.JSON(http.StatusNotFound, gin.H{"error": singularName(prefix) + " not found"})
 			return
 		}
 		c.JSON(http.StatusOK, instance)
@@ -334,6 +416,10 @@ func registerSimpleCRUD(group *gin.RouterGroup, services store.Services, model i
 		case *models.Showroom:
 			v.CreatedAt, v.UpdatedAt = time.Now(), time.Now()
 		}
+		if err := validateMasterRelations(services, prefix, instance); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 		if err := services.Repos.DB.Create(instance).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -343,11 +429,15 @@ func registerSimpleCRUD(group *gin.RouterGroup, services store.Services, model i
 	group.PUT("/update/:id", func(c *gin.Context) {
 		instance := emptyItemFor(prefix)
 		if err := services.Repos.DB.Model(model).First(instance, c.Param("id")).Error; err != nil {
-			c.Status(http.StatusNotFound)
+			c.JSON(http.StatusNotFound, gin.H{"error": singularName(prefix) + " not found"})
 			return
 		}
 		if err := c.ShouldBindJSON(instance); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if err := validateMasterRelations(services, prefix, instance); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
 		if err := services.Repos.DB.Save(instance).Error; err != nil {
@@ -382,65 +472,44 @@ func registerLoans(api *gin.RouterGroup, services store.Services) {
 		c.JSON(http.StatusCreated, resp)
 	})
 	group.GET("/list", func(c *gin.Context) {
-		var loans []models.Loan
 		page := maxInt(queryInt(c, "page", 1), 1)
 		size := maxInt(queryInt(c, "size", 25), 1)
-		query := services.Repos.DB.Preload("Borrower").Preload("Guarantor").Preload("Vehicle").Where("is_deleted = false AND loan_status NOT IN ?", []string{"CLOSED", "PRE_CLOSE"})
-		if branchID := c.Query("branchId"); branchID != "" {
-			query = query.Where("branch_id = ?", branchID)
+		var branchID *uint64
+		if value := c.Query("branchId"); value != "" {
+			parsed, _ := strconv.ParseUint(value, 10, 64)
+			branchID = &parsed
 		}
-		if orgID := c.Query("organization"); orgID != "" {
-			query = query.Where("organization_id = ?", orgID)
+		var orgID *uint64
+		if value := c.Query("organization"); value != "" {
+			parsed, _ := strconv.ParseUint(value, 10, 64)
+			orgID = &parsed
 		}
-		var total int64
-		query.Model(&models.Loan{}).Count(&total)
-		query.Offset((page - 1) * size).Limit(size).Find(&loans)
-
-		content := make([]gin.H, 0, len(loans))
-		for _, loan := range loans {
-			content = append(content, gin.H{
-				"loanId": loan.ID, "loanAmount": loan.LoanAmount, "documentCharges": loan.DocumentCharges,
-				"commission": loan.Commission, "numberOfInstallments": loan.NumberOfInstallments,
-				"installmentStartDate": loan.InstallmentDueDate.Format("2006-01-02"), "hpNumber": loan.HPNumber,
-				"loanRecipit": loan.LoanRecipit, "borrowerName": loan.Borrower.Name, "borrowerMobile": loan.Borrower.PrimaryMobile,
-				"guarantorName": loan.Guarantor.Name, "guarantorMobile": loan.Guarantor.Mobile,
-				"vehicleNumber": loan.Vehicle.VehicleNumber, "makeModel": loan.Vehicle.MakeModel,
-				"isFullyPaid": false, "isOverdue30Days": false, "loanStatus": loan.LoanStatus, "riskLevel": loan.RiskLevel,
-				"maxOverdueDays": 0, "totalOverdueAmount": decimal.Zero, "interestRate": loan.InterestRate, "interestType": loan.InterestType,
-				"overduePercentage": loan.OverduePercentage, "penaltyFixedAmount": loan.PenaltyFixedAmount,
-			})
+		resp, err := services.GetLoanSummaries(branchID, orgID, page, size, false)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
 		}
-		c.JSON(http.StatusOK, pageResponse(content, page-1, size, total))
+		c.JSON(http.StatusOK, resp)
 	})
 	group.GET("/closedList", func(c *gin.Context) {
-		var loans []models.Loan
 		page := maxInt(queryInt(c, "page", 1), 1)
 		size := maxInt(queryInt(c, "size", 25), 1)
-		query := services.Repos.DB.Preload("Borrower").Preload("Guarantor").Preload("Vehicle").Where("loan_status IN ? AND is_deleted = false", []string{"CLOSED", "PRE_CLOSE"})
-		if branchID := c.Query("branchId"); branchID != "" {
-			query = query.Where("branch_id = ?", branchID)
+		var branchID *uint64
+		if value := c.Query("branchId"); value != "" {
+			parsed, _ := strconv.ParseUint(value, 10, 64)
+			branchID = &parsed
 		}
-		if orgID := c.Query("organization"); orgID != "" {
-			query = query.Where("organization_id = ?", orgID)
+		var orgID *uint64
+		if value := c.Query("organization"); value != "" {
+			parsed, _ := strconv.ParseUint(value, 10, 64)
+			orgID = &parsed
 		}
-		var total int64
-		query.Model(&models.Loan{}).Count(&total)
-		query.Offset((page - 1) * size).Limit(size).Find(&loans)
-		content := make([]gin.H, 0, len(loans))
-		for _, loan := range loans {
-			content = append(content, gin.H{
-				"loanId": loan.ID, "loanAmount": loan.LoanAmount, "documentCharges": loan.DocumentCharges,
-				"commission": loan.Commission, "numberOfInstallments": loan.NumberOfInstallments,
-				"installmentStartDate": loan.InstallmentDueDate.Format("2006-01-02"), "hpNumber": loan.HPNumber,
-				"loanRecipit": loan.LoanRecipit, "borrowerName": loan.Borrower.Name, "borrowerMobile": loan.Borrower.PrimaryMobile,
-				"guarantorName": loan.Guarantor.Name, "guarantorMobile": loan.Guarantor.Mobile,
-				"vehicleNumber": loan.Vehicle.VehicleNumber, "makeModel": loan.Vehicle.MakeModel,
-				"isFullyPaid": loan.LoanStatus == "CLOSED", "isOverdue30Days": false, "loanStatus": loan.LoanStatus, "riskLevel": loan.RiskLevel,
-				"maxOverdueDays": 0, "totalOverdueAmount": decimal.Zero, "interestRate": loan.InterestRate, "interestType": loan.InterestType,
-				"overduePercentage": loan.OverduePercentage, "penaltyFixedAmount": loan.PenaltyFixedAmount,
-			})
+		resp, err := services.GetLoanSummaries(branchID, orgID, page, size, true)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
 		}
-		c.JSON(http.StatusOK, pageResponse(content, page-1, size, total))
+		c.JSON(http.StatusOK, resp)
 	})
 	group.POST("/payInstallment", func(c *gin.Context) {
 		var req store.InstallmentPaymentRequest
@@ -460,22 +529,17 @@ func registerLoans(api *gin.RouterGroup, services store.Services) {
 		c.JSON(http.StatusOK, resp)
 	})
 	group.GET("/:loanId/detail", func(c *gin.Context) {
-		var loan models.Loan
-		if err := services.Repos.DB.Preload("Borrower").Preload("Guarantor").Preload("Vehicle").Where("id = ? AND is_deleted = false", c.Param("loanId")).First(&loan).Error; err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Loan not found"})
+		loanID, _ := strconv.ParseUint(c.Param("loanId"), 10, 64)
+		resp, err := services.GetLoanDetail(loanID)
+		if err != nil {
+			if httpErr, ok := store.AsHTTPError(err); ok {
+				c.JSON(httpErr.Status, gin.H{"error": httpErr.Message})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		var installments []models.Installment
-		services.Repos.DB.Where("loan_id = ? AND is_deleted = false", loan.ID).Order("installment_number asc").Find(&installments)
-		c.JSON(http.StatusOK, gin.H{
-			"loanId": loan.ID, "loanAmount": loan.LoanAmount, "documentCharges": loan.DocumentCharges, "commission": loan.Commission,
-			"numberOfInstallments": loan.NumberOfInstallments, "installmentStartDate": loan.InstallmentDueDate.Format("2006-01-02"),
-			"referredByType": loan.ReferredByType, "referredById": loan.ReferredByID, "referredByName": "", "status": loan.LoanStatus,
-			"hpNumber": loan.HPNumber, "loanRecipit": loan.LoanRecipit, "totalInterestAmount": loan.TotalInterestAmount,
-			"interestRate": loan.InterestRate, "interestType": loan.InterestType, "overduePercentage": loan.OverduePercentage,
-			"penaltyFixedAmount": loan.PenaltyFixedAmount, "riskLevel": loan.RiskLevel, "overallPaidAmount": decimal.Zero, "overallDueAmount": decimal.Zero,
-			"borrower": loan.Borrower, "guarantor": loan.Guarantor, "vehicle": loan.Vehicle, "installments": installments, "statusHistory": []gin.H{},
-		})
+		c.JSON(http.StatusOK, resp)
 	})
 	group.POST("/:loanId/changeStatus", func(c *gin.Context) {
 		var req store.ChangeLoanStatusRequest
@@ -496,10 +560,29 @@ func registerLoans(api *gin.RouterGroup, services store.Services) {
 		c.JSON(http.StatusOK, resp)
 	})
 	group.GET("/search", func(c *gin.Context) {
-		c.JSON(http.StatusNotImplemented, gin.H{"error": "loan search parity still needs business-rule porting"})
+		page := queryInt(c, "page", 0)
+		if page <= 0 {
+			page = 1
+		}
+		size := maxInt(queryInt(c, "size", 10), 1)
+		resp, err := services.SearchLoans(c.Query("search"), page, size)
+		if err != nil {
+			if httpErr, ok := store.AsHTTPError(err); ok {
+				c.JSON(httpErr.Status, gin.H{"error": httpErr.Message})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, resp)
 	})
 	group.DELETE("/delete/:loanId", func(c *gin.Context) {
-		if err := services.Repos.DB.Model(&models.Loan{}).Where("id = ?", c.Param("loanId")).Update("is_deleted", true).Error; err != nil {
+		loanID, _ := strconv.ParseUint(c.Param("loanId"), 10, 64)
+		if err := services.SoftDeleteLoan(loanID); err != nil {
+			if httpErr, ok := store.AsHTTPError(err); ok {
+				c.JSON(httpErr.Status, gin.H{"error": httpErr.Message})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to delete loan"})
 			return
 		}
@@ -557,7 +640,14 @@ func registerReports(api *gin.RouterGroup, services store.Services) {
 		}
 		resp, err := services.GenerateDailyReports(at, true)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			message := err.Error()
+			if strings.TrimSpace(message) == "" {
+				message = "Daily report generation failed"
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"date":  at.Format("2006-01-02"),
+				"error": message,
+			})
 			return
 		}
 		c.JSON(http.StatusOK, resp)
@@ -572,7 +662,17 @@ func registerReports(api *gin.RouterGroup, services store.Services) {
 		}
 		resp, err := services.GenerateMonthlyReports(at, true)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			startDate := time.Date(at.Year(), at.Month(), 1, 0, 0, 0, 0, location)
+			endDate := startDate.AddDate(0, 1, -1)
+			message := err.Error()
+			if strings.TrimSpace(message) == "" {
+				message = "Monthly report generation failed"
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"startDate": startDate.Format("2006-01-02"),
+				"endDate":   endDate.Format("2006-01-02"),
+				"error":     message,
+			})
 			return
 		}
 		c.JSON(http.StatusOK, resp)
@@ -626,6 +726,53 @@ func emptyItemFor(prefix string) interface{} {
 	default:
 		return &models.Showroom{}
 	}
+}
+
+func singularName(prefix string) string {
+	switch prefix {
+	case "agents":
+		return "Agent"
+	case "consultants":
+		return "Consultant"
+	case "mechanics":
+		return "Mechanic"
+	default:
+		return "Showroom"
+	}
+}
+
+func validateMasterRelations(services store.Services, prefix string, instance interface{}) error {
+	switch v := instance.(type) {
+	case *models.Agent:
+		return validateOrgBranch(services, v.OrganizationID, v.BranchID, true)
+	case *models.Consultant:
+		return validateOrgBranch(services, v.OrganizationID, v.BranchID, prefix != "consultants")
+	case *models.Mechanic:
+		return validateOrgBranch(services, v.OrganizationID, v.BranchID, true)
+	case *models.Showroom:
+		return validateOrgBranch(services, v.OrganizationID, v.BranchID, true)
+	default:
+		return nil
+	}
+}
+
+func validateOrgBranch(services store.Services, orgID uint64, branchID *uint64, requireOrg bool) error {
+	if requireOrg && orgID == 0 {
+		return fmt.Errorf("Organization ID is required")
+	}
+	if orgID != 0 {
+		var org models.Organization
+		if err := services.Repos.DB.First(&org, orgID).Error; err != nil {
+			return fmt.Errorf("Organization not found")
+		}
+	}
+	if branchID != nil {
+		var branch models.Branch
+		if err := services.Repos.DB.First(&branch, *branchID).Error; err != nil {
+			return fmt.Errorf("Branch not found")
+		}
+	}
+	return nil
 }
 
 func pageResponse(content interface{}, page, size int, total int64) gin.H {
